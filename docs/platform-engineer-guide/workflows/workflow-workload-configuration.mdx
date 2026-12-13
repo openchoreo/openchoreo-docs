@@ -7,7 +7,7 @@ description: Configure OAuth authentication and authorization for CI workflows t
 
 CI workflows in OpenChoreo use the `generate-workload` ClusterWorkflowTemplate to create and update Workload CRs via the OpenChoreo API. This workflow step authenticates as a service account using the OAuth 2.0 client credentials grant.
 
-By default, OpenChoreo ships with ThunderID as the identity provider and a pre-configured OAuth client (`openchoreo-workload-publisher-client`) for development and testing. When using an external identity provider, platform engineers must configure the OAuth application, store the credentials, update the workflow template, and set up the authorization binding.
+By default, OpenChoreo ships with ThunderID as the identity provider and a pre-configured OAuth client (`openchoreo-workload-publisher-client`) for development and testing. When using an external identity provider, platform engineers must configure the OAuth application, store the credentials, configure the platform-owned workflow arguments, and set up the authorization binding.
 
 ## Prerequisites
 
@@ -15,7 +15,8 @@ Before configuring, ensure you have:
 
 1. An external identity provider integrated with OpenChoreo (see [Identity Provider Configuration](../identity-configuration.mdx))
 2. Access to create OAuth applications in your identity provider
-3. `kubectl` access to the cluster
+3. Platform-engineer access to update ClusterWorkflows in the Control Plane and ClusterWorkflowTemplates in the Workflow Plane
+4. `kubectl` and `jq`
 
 ## Step 1: Create an OAuth Application
 
@@ -28,54 +29,109 @@ Note the **client ID** and **client secret** — you will need them in the follo
 
 ## Step 2: Store the Client Secret
 
-Store the OAuth client secret in a Kubernetes secret so it can be mounted into workflow steps:
+The endpoint settings below do not change how the client secret is loaded. Secret-store integration is tracked separately in [openchoreo/openchoreo#5782](https://github.com/openchoreo/openchoreo/pull/5782). Until that change is installed, the sample templates still use an `oauth-client-secret` input with a local development default. Do not put a production secret in that input or its default.
+
+For an installation using the existing templates, provision a Kubernetes Secret in each workflow execution namespace (`workflows-<namespace-name>`) on the Workflow Plane cluster. Use your secret manager or a protected file to supply its `client-secret` key. For example, with a protected local file:
 
 ```bash
 kubectl create secret generic workload-publisher-oauth-secret \
-  -n <workflow-plane-namespace> \
-  --from-literal=client-secret="<YOUR_OAUTH_CLIENT_SECRET>"
+  -n workflows-<namespace-name> \
+  --from-file=client-secret=/secure/path/client-secret
 ```
 
-:::tip
-For managing secrets in production environments, refer to the [Secret Management](../secret-management.mdx) guide for best practices using External Secrets Operator.
-:::
-
-## Step 3: Update the ClusterWorkflowTemplate
-
-`ClusterWorkflowTemplate` is an [Argo Workflows](https://argo-workflows.readthedocs.io/) resource, not an OpenChoreo abstraction — none of OpenChoreo's tooling (CLI, Backstage plugin, MCP) can create or update it, so this step is done directly with `kubectl` against the Workflow Plane cluster:
-
-```bash
-kubectl edit clusterworkflowtemplate generate-workload
-```
-
-The `generate-workload` ClusterWorkflowTemplate accepts OAuth and API server parameters as inputs. Update the default values to point to your identity provider and API server:
+In the `generate-workload-cr` container, replace the `CLIENT_SECRET` environment entry with a Secret reference, removing its existing `value`:
 
 ```yaml
-- name: generate-workload-cr
-  inputs:
-    parameters:
-      - name: oauth-token-url
-        default: "https://your-idp.example.com/oauth2/token"
-      - name: oauth-client-id
-        default: "<your-client-id>"
-      - name: oauth-client-secret
-        default: "<your-client-secret>"
-      - name: api-server-url
-        default: "<your-api-server-url>"
+- name: CLIENT_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: workload-publisher-oauth-secret
+      key: client-secret
 ```
 
-| Parameter             | Description                                          |
-| --------------------- | ---------------------------------------------------- |
-| `oauth-token-url`     | Your identity provider's token endpoint              |
-| `oauth-client-id`     | Client ID of the OAuth application created in Step 1 |
-| `oauth-client-secret` | Client secret (or reference to Kubernetes secret)    |
-| `api-server-url`      | URL of the OpenChoreo API server                     |
+This is a platform-managed customization of the ClusterWorkflowTemplate, applied in the Workflow Plane cluster. The Secret must exist before a build runs. See [Secret Management](../secret-management.mdx) to provision it with External Secrets Operator rather than copying secrets manually. Once the separate secret-store integration is installed, use its per-run secret and `workload-publisher-oauth-client-secret` store key instead of this customization.
 
-:::tip
-For production deployments, mount the client secret from the Kubernetes secret into the workflow step as an environment variable or volume, rather than passing it as a workflow parameter. Refer to the [Argo Workflows documentation](https://argo-workflows.readthedocs.io/en/latest/walk-through/kubernetes-resources/) for details on referencing secrets in workflow templates.
+## Step 3: Configure Authentication Endpoints
+
+Platform engineers set `oauth-token-url` and `oauth-host-header` in each build **ClusterWorkflow** on the Control Plane cluster, under `spec.runTemplate.spec.arguments.parameters`:
+
+```yaml
+spec:
+  runTemplate:
+    spec:
+      arguments:
+        parameters:
+          # Other workflow arguments remain here.
+          - name: oauth-token-url
+            value: "https://idp.example.com/realms/openchoreo/protocol/openid-connect/token"
+          - name: oauth-host-header
+            value: ""
+```
+
+The URL above is an example Keycloak realm token endpoint. Use the `token_endpoint` advertised by your provider's OpenID discovery document, reachable from the Workflow Plane pods. For a standard ThunderID installation, use `https://thunder.<control-plane-base-domain>/oauth2/token`.
+
+The settings flow from the ClusterWorkflow's `runTemplate` arguments through the `generate-workload-cr` step inputs into the container's `OAUTH_URL` and `OAUTH_HOST` environment variables. Changing the endpoint requires no edit to the underlying `generate-workload` ClusterWorkflowTemplate.
+
+:::warning[Platform-controlled authentication destination]
+Keep these values out of the developer-facing `spec.parameters` schema and do not derive them from developer parameters, repository contents, or build environment variables. The workload-publisher client holds privileged permissions; letting developers redirect its token request would disclose its client secret. Only platform engineers should be allowed to update the ClusterWorkflow and ClusterWorkflowTemplate resources.
 :::
 
-See the [sample workflow template](https://github.com/openchoreo/openchoreo/blob/main/samples/getting-started/workflow-templates/generate-workload.yaml) for a complete example.
+| Installation       | `oauth-token-url`                                          | `oauth-host-header`                                               |
+| ------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------- |
+| Standard ThunderID | `https://thunder.<control-plane-base-domain>/oauth2/token` | `""`                                                              |
+| Local k3d          | `http://host.k3d.internal:8080/oauth2/token`               | `thunder.openchoreo.localhost`                                    |
+| External IdP       | Provider's HTTPS token endpoint                            | `""`, unless a platform-managed gateway requires a different Host |
+
+An empty Host value omits the override entirely, so the request uses the host from the token URL. The local k3d installer configures both local values above. HTTP is for the isolated local k3d installation; use HTTPS with a trusted certificate for external providers. OAuth token requests verify TLS certificates.
+
+Apply the configuration to all four default builders. The following commands target your current Control Plane context and preserve the other workflow arguments (requires `jq`):
+
+```bash
+# Stop this configuration block on failure without exiting the interactive shell.
+(
+TOKEN_URL="https://idp.example.com/realms/openchoreo/protocol/openid-connect/token"
+OAUTH_HOST_HEADER=""
+for builder in dockerfile-builder ballerina-buildpack-builder gcp-buildpacks-builder paketo-buildpacks-builder; do
+  wf_json=$(kubectl get clusterworkflow "$builder" -o json) || { echo "ERROR: Failed to get ClusterWorkflow $builder" >&2; exit 1; }
+  patch=$(printf '%s' "$wf_json" | jq -ces \
+    --arg url "$TOKEN_URL" \
+    --arg host "$OAUTH_HOST_HEADER" '
+    if length != 1 or (.[0] | type) != "object" then
+      error("expected a single ClusterWorkflow JSON object")
+    else
+      .[0].spec.runTemplate.spec.arguments.parameters as $args |
+      if ($args | type) != "array" or any($args[]; type != "object") then
+        error("expected spec.runTemplate.spec.arguments.parameters to be an array of objects")
+      else
+        [range($args | length) | select($args[.].name == "oauth-token-url")] as $u |
+        [range($args | length) | select($args[.].name == "oauth-host-header")] as $h |
+        if ($u | length) != 1 or ($h | length) != 1 then
+          error("expected exactly one oauth-token-url and oauth-host-header parameter")
+        else
+          [
+            {"op":"test","path":"/spec/runTemplate/spec/arguments/parameters/\($u[0])/name","value":"oauth-token-url"},
+            {"op":(if ($args[$u[0]] | has("value")) then "replace" else "add" end),"path":"/spec/runTemplate/spec/arguments/parameters/\($u[0])/value","value":$url},
+            {"op":"test","path":"/spec/runTemplate/spec/arguments/parameters/\($h[0])/name","value":"oauth-host-header"},
+            {"op":(if ($args[$h[0]] | has("value")) then "replace" else "add" end),"path":"/spec/runTemplate/spec/arguments/parameters/\($h[0])/value","value":$host}
+          ]
+        end
+      end
+    end
+  ') || { echo "ERROR: Failed to construct OAuth patch for $builder" >&2; exit 1; }
+  kubectl patch clusterworkflow "$builder" --type=json -p "$patch" || { echo "ERROR: Failed to patch ClusterWorkflow $builder" >&2; exit 1; }
+done
+)
+```
+
+Also configure any custom build ClusterWorkflows, including the custom linter sample. Keep the platform settings in your installation manifests so reapplying the defaults does not overwrite them.
+
+### Client ID, scope, and API address
+
+The existing template inputs `oauth-client-id`, `oauth-scope`, and `api-server-url` remain platform-managed settings on the `generate-workload` ClusterWorkflowTemplate. Set the client ID to the application created in Step 1, request the scopes your provider requires, and point `api-server-url` at the Control Plane API. For the k3d template, `api-server-host-header` controls API routing separately from OAuth routing. Configure these through platform-owned step arguments or template inputs; do not add them to developer parameters.
+
+### Upgrading existing workflows
+
+Apply updated ClusterWorkflows with explicit `oauth-token-url` step arguments before installing the updated `generate-workload` template. The token URL no longer has a template default; custom workflows that omit it must add the argument. Update both the top-level workflow arguments and the `generate-workload-cr` step's input handoff. Migrate any endpoint customization previously made in template defaults to the ClusterWorkflow. An empty token URL fails before credentials are sent. Pause builds during the upgrade and resume them after both resources are updated.
 
 ## Step 4: Configure Authorization
 
@@ -126,13 +182,13 @@ After configuring, verify the setup:
 1. **Check that the secret exists:**
 
    ```bash
-   kubectl get secret workload-publisher-oauth-secret -n <workflow-plane-namespace>
+   kubectl get secret workload-publisher-oauth-secret -n workflows-<namespace-name>
    ```
 
-2. **Verify the ClusterWorkflowTemplate is updated:**
+2. **Verify the platform endpoint configuration:**
 
    ```bash
-   kubectl get clusterworkflowtemplate generate-workload -o yaml
+   kubectl get clusterworkflow dockerfile-builder -o yaml
    ```
 
 3. **Verify the authorization binding was created:**
@@ -141,7 +197,9 @@ After configuring, verify the setup:
    occ clusterauthzrolebinding list | grep workload-publisher
    ```
 
-4. **Trigger a build** and check that the workflow step successfully obtains an OAuth token and creates/updates the Workload CR.
+4. **Check the secret wiring** in the Workflow Plane template without printing Secret data.
+
+5. **Trigger a build** and check that the workflow step successfully obtains an OAuth token and creates/updates the Workload CR.
 
 ## See Also
 

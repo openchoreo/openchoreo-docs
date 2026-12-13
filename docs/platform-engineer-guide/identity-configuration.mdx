@@ -178,6 +178,7 @@ The following components require OAuth client configuration:
 **Workload Publisher (CI Workflows):**
 
 - For configuration steps, see the [Workload Publishing Credentials](./workflows/workflow-workload-configuration.mdx) guide
+- Platform engineers configure the token endpoint and optional OAuth Host header in each build ClusterWorkflow’s `spec.runTemplate.spec.arguments.parameters`. Leave the Host header empty for an external IdP unless gateway routing requires an override. Keep both settings out of developer-facing parameters because the client has privileged publishing permissions. Endpoint configuration is independent of client-secret provisioning; follow the linked guide for the installed template’s secret wiring.
 
 **Observer (uid-resolver):**
 
